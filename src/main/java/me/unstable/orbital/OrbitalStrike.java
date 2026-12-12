@@ -6,6 +6,7 @@ import org.bukkit.command.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerFishEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -28,14 +29,12 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     private static final Random RANDOM = new Random();
 
     // ---- Tweak these ----
-    private static final boolean HIT_SHOOTER = true;  // false = you can't be killed by your own strike
-
     // NUKE
-    private static final double NUKE_RADIUS = 60;     // perfect circle, in blocks
-    private static final int NUKE_DEPTH = 25;         // crater depth at the center
-    private static final int NUKE_CLEAR_TICKS = 20;   // shockwave duration (20 = 1 second)
-    private static final int NUKE_TNT = 600;          // falling TNT (visual + damage)
-    private static final int NUKE_TNT_PER_TICK = 30;
+    private static final double NUKE_RADIUS = 40;     // perfect circle, in blocks
+    private static final int NUKE_DEPTH = 18;         // crater depth at the center
+    private static final int NUKE_CLEAR_TICKS = 20;   // crater shockwave duration (20 = 1 second)
+    private static final int NUKE_TNT = 200;          // total falling TNT
+    private static final int NUKE_TNT_PER_TICK = 10;
 
     // STAB
     private static final int STAB_RADIUS = 5;                   // width of the hole
@@ -137,10 +136,20 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
 
     @EventHandler
     public void onExplode(EntityExplodeEvent e) {
-        // cannon TNT is for show + damage only; the plugin clears blocks itself (perfect circle)
+        // cannon TNT only hurts; the plugin clears blocks itself (perfect circle)
         if (e.getEntity() instanceof TNTPrimed t
                 && t.getPersistentDataContainer().has(tntKey, PersistentDataType.BYTE)) {
             e.blockList().clear();
+        }
+    }
+
+    @EventHandler
+    public void onTntDamage(EntityDamageByEntityEvent e) {
+        // cannon TNT one-shots players, even in full Protection 3 diamond armor
+        if (e.getDamager() instanceof TNTPrimed t
+                && t.getPersistentDataContainer().has(tntKey, PersistentDataType.BYTE)
+                && e.getEntity() instanceof Player) {
+            e.setDamage(1000.0);
         }
     }
 
@@ -178,9 +187,28 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     private void beam(Location target, Particle particle, int height) {
         World w = target.getWorld();
         int top = Math.min(w.getMaxHeight(), (int) target.getY() + height);
-        for (double y = target.getY(); y < top; y += 1.5) {
-            w.spawnParticle(particle, target.getX(), y, target.getZ(), 2, 0.05, 0, 0.05, 0);
+        for (double y = target.getY(); y < top; y += 3) {
+            w.spawnParticle(particle, target.getX(), y, target.getZ(), 1, 0.05, 0, 0.05, 0);
         }
+    }
+
+    /** Keeps the chunks in a circle loaded + ticking so TNT works everywhere (no square cut-off). */
+    private void holdChunks(World w, int tx, int tz, double radius, long releaseAfterTicks) {
+        int cr = (int) Math.ceil(radius / 16.0) + 1;
+        int ccx = tx >> 4, ccz = tz >> 4;
+        List<int[]> held = new ArrayList<>();
+        for (int cx = ccx - cr; cx <= ccx + cr; cx++) {
+            for (int cz = ccz - cr; cz <= ccz + cr; cz++) {
+                double dx = (cx * 16 + 8) - tx, dz = (cz * 16 + 8) - tz;
+                if (Math.sqrt(dx * dx + dz * dz) > radius + 16) continue;
+                if (w.addPluginChunkTicket(cx, cz, this)) held.add(new int[]{cx, cz});
+            }
+        }
+        new BukkitRunnable() {
+            @Override public void run() {
+                for (int[] c : held) w.removePluginChunkTicket(c[0], c[1], OrbitalStrike.this);
+            }
+        }.runTaskLater(this, releaseAfterTicks);
     }
 
     private void spawnTnt(Location l, Player shooter, float yield, int fuse) {
@@ -206,33 +234,15 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         }
     }
 
-    private boolean skip(Player shooter, Player v) {
-        if (!HIT_SHOOTER && v.equals(shooter)) return true;
-        return v.getGameMode() == GameMode.CREATIVE || v.getGameMode() == GameMode.SPECTATOR;
-    }
-
-    /** Kills every player inside a circle (any height). Bypasses armor, protection, absorption and totems. */
-    private void killPlayersInCircle(Player shooter, Location c, double r) {
-        for (Player v : c.getWorld().getPlayers()) {
-            if (skip(shooter, v)) continue;
-            Location l = v.getLocation();
-            double dx = l.getX() - c.getX(), dz = l.getZ() - c.getZ();
-            if (dx * dx + dz * dz <= r * r) {
-                v.setAbsorptionAmount(0);
-                v.setHealth(0);
-            }
-        }
-    }
-
     // ---------- NUKE ----------
 
     private void fireNuke(Player shooter, Location target) {
+        holdChunks(target.getWorld(), target.getBlockX(), target.getBlockZ(), NUKE_RADIUS, 200L);
         new BukkitRunnable() {
             int t = 0;
             @Override public void run() {
                 if (t < 20) { // 1 second delay
                     beam(target, Particle.END_ROD, 200);
-                    beam(target, Particle.FLAME, 100);
                     t++;
                     return;
                 }
@@ -247,13 +257,6 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         final int tx = target.getBlockX(), tz = target.getBlockZ();
         final int ground = target.getBlockY() - 1;
         final int sky = skyY(target);
-
-        // Instant: effects + everyone in the circle dies
-        w.strikeLightningEffect(target);
-        w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.5f);
-        w.spawnParticle(Particle.EXPLOSION_EMITTER, target, 20, 6, 3, 6, 0);
-        w.createExplosion(target, 10f, false, false, shooter);
-        killPlayersInCircle(shooter, target, NUKE_RADIUS);
 
         // Shockwave: a perfect circle of terrain vanishes, expanding outward from the center
         new BukkitRunnable() {
@@ -289,7 +292,7 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
                     double a = spawned * 2.399963229728653; // golden angle
                     double x = target.getX() + Math.cos(a) * r;
                     double z = target.getZ() + Math.sin(a) * r;
-                    spawnTnt(new Location(w, x, sky + RANDOM.nextInt(8), z), shooter, 4f, 28);
+                    spawnTnt(new Location(w, x, sky + RANDOM.nextInt(8), z), shooter, 4f, 30);
                 }
             }
         }.runTaskTimer(this, 0L, 1L);
@@ -298,6 +301,7 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     // ---------- STAB ----------
 
     private void fireStab(Player shooter, Location target) {
+        holdChunks(target.getWorld(), target.getBlockX(), target.getBlockZ(), STAB_RADIUS + 8, 200L);
         new BukkitRunnable() {
             int t = 0;
             @Override public void run() {
@@ -317,12 +321,6 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         final int tx = target.getBlockX(), tz = target.getBlockZ();
         final int sky = skyY(target);
 
-        // Instant: effects + everyone in the shaft dies
-        w.strikeLightningEffect(target);
-        w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.8f);
-        w.spawnParticle(Particle.EXPLOSION_EMITTER, target, 5, 2, 2, 2, 0);
-        killPlayersInCircle(shooter, target, STAB_RADIUS + 1);
-
         // Instant: a perfectly round shaft all the way down to bedrock
         for (int dx = -STAB_RADIUS; dx <= STAB_RADIUS; dx++) {
             for (int dz = -STAB_RADIUS; dz <= STAB_RADIUS; dz++) {
@@ -333,13 +331,15 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
             }
         }
 
-        // TNT waves falling down the shaft: 10, then 20, then 30, then 40
+        // TNT waves falling down the shaft: 10, then 20, then 30, then 40.
+        // Fuses are spread out so TNT explodes at every depth, including near the surface.
         for (int i = 0; i < STAB_WAVES.length; i++) {
             final int count = STAB_WAVES[i];
             new BukkitRunnable() {
                 @Override public void run() {
                     for (int n = 0; n < count; n++) {
-                        spawnTnt(new Location(w, target.getX(), sky + (n % 5), target.getZ()), shooter, 6f, 50);
+                        spawnTnt(new Location(w, target.getX(), sky + (n % 5), target.getZ()),
+                                shooter, 6f, 25 + RANDOM.nextInt(50));
                     }
                 }
             }.runTaskLater(this, (long) i * STAB_WAVE_TICKS);
