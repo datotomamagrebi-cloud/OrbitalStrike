@@ -1,0 +1,14 @@
+name: OrbitalStrike
+version: 1.0.0
+main: me.unstable.orbital.OrbitalStrike
+api-version: "1.21"
+description: Unstable SMP style orbital strike cannons (nuke + stab)
+commands:
+  orbitalstrike:
+    description: Get an orbital strike cannon
+    usage: /orbitalstrike <nuke|stab> [player]
+    aliases: [os]
+permissions:
+  orbitalstrike.admin:
+    description: Allows getting and using orbital strike cannons
+    default: op
