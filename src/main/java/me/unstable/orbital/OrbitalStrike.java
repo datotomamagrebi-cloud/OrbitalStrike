@@ -5,14 +5,17 @@ import org.bukkit.command.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.player.PlayerFishEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Vector;
 
 import java.util.*;
 
@@ -20,10 +23,11 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
 
     private static final String PERM = "orbitalstrike.admin";
     private static final double MAX_RANGE = 300;
-    private static final long COOLDOWN_MS = 5000;
+    private static final boolean HIT_SHOOTER = false; // set true to test on yourself
+    private static final int FALL_TICKS = 22;         // how long TNT falls before impact
+    private static final Random RANDOM = new Random();
 
     private NamespacedKey typeKey;
-    private final Map<UUID, Long> cooldowns = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -77,20 +81,22 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         return List.of();
     }
 
-    // ---------- Item ----------
+    // ---------- Item (fishing rod with 1 durability left) ----------
 
     private ItemStack createCannon(String type) {
         boolean nuke = type.equals("nuke");
-        ItemStack item = new ItemStack(nuke ? Material.BLAZE_ROD : Material.END_ROD);
+        ItemStack item = new ItemStack(Material.FISHING_ROD);
         ItemMeta meta = item.getItemMeta();
         meta.setDisplayName((nuke ? ChatColor.DARK_RED : ChatColor.LIGHT_PURPLE) + "" + ChatColor.BOLD
                 + "Orbital Strike Cannon " + ChatColor.GRAY + "[" + (nuke ? "NUKE" : "STAB") + "]");
         meta.setLore(List.of(
                 ChatColor.GRAY + "Right-click to call down a strike",
                 ChatColor.GRAY + "where you are looking.",
-                ChatColor.RED + "Instantly kills players."));
-        meta.addEnchant(org.bukkit.enchantments.Enchantment.UNBREAKING, 1, true);
-        meta.addItemFlags(org.bukkit.inventory.ItemFlag.HIDE_ENCHANTS);
+                ChatColor.RED + "Single use. Breaks when fired."));
+        meta.setEnchantmentGlintOverride(true);
+        if (meta instanceof Damageable d) {
+            d.setDamage(Material.FISHING_ROD.getMaxDurability() - 1); // 1 durability left
+        }
         meta.getPersistentDataContainer().set(typeKey, PersistentDataType.STRING, type);
         item.setItemMeta(meta);
         return item;
@@ -102,6 +108,15 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     }
 
     // ---------- Firing ----------
+
+    @EventHandler
+    public void onFish(PlayerFishEvent e) {
+        // stop the rod from casting a bobber
+        if (getType(e.getPlayer().getInventory().getItemInMainHand()) != null
+                || getType(e.getPlayer().getInventory().getItemInOffHand()) != null) {
+            e.setCancelled(true);
+        }
+    }
 
     @EventHandler
     public void onInteract(PlayerInteractEvent e) {
@@ -118,47 +133,57 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
             return;
         }
 
-        long now = System.currentTimeMillis();
-        long last = cooldowns.getOrDefault(p.getUniqueId(), 0L);
-        if (now - last < COOLDOWN_MS) {
-            p.sendMessage(ChatColor.RED + "Cannon recharging (" + ((COOLDOWN_MS - (now - last)) / 1000 + 1) + "s)");
-            return;
-        }
-
         RayTraceResult hit = p.getWorld().rayTraceBlocks(p.getEyeLocation(), p.getEyeLocation().getDirection(),
                 MAX_RANGE, FluidCollisionMode.NEVER, true);
         if (hit == null || hit.getHitBlock() == null) {
-            p.sendMessage(ChatColor.RED + "No target in range.");
+            p.sendMessage(ChatColor.RED + "No target. Look at a block (must be in loaded chunks).");
             return;
         }
 
-        cooldowns.put(p.getUniqueId(), now);
+        // Rod breaks when fired
+        p.getInventory().setItemInMainHand(null);
+
         Location target = hit.getHitBlock().getLocation().add(0.5, 1, 0.5);
         if (type.equals("nuke")) fireNuke(p, target); else fireStab(p, target);
     }
 
     // ---------- Shared helpers ----------
 
-    private void beam(Location target, Particle particle, int ticksHeight) {
+    private void beam(Location target, Particle particle, int height) {
         World w = target.getWorld();
-        int top = Math.min(w.getMaxHeight(), (int) target.getY() + ticksHeight);
+        int top = Math.min(w.getMaxHeight(), (int) target.getY() + height);
         for (double y = target.getY(); y < top; y += 1.5) {
             w.spawnParticle(particle, target.getX(), y, target.getZ(), 2, 0.05, 0, 0.05, 0);
         }
     }
 
+    private void spawnTnt(Location l, Player shooter, float yield) {
+        TNTPrimed t = l.getWorld().spawn(l, TNTPrimed.class);
+        t.setFuseTicks(FALL_TICKS + 3);
+        t.setYield(yield);
+        t.setSource(shooter);
+        t.setVelocity(new Vector(0, -2.5, 0));
+    }
+
+    private int skyY(Location target) {
+        return Math.min(target.getWorld().getMaxHeight() - 2, (int) target.getY() + 60);
+    }
+
+    private boolean skip(Player shooter, Player v) {
+        if (!HIT_SHOOTER && v.equals(shooter)) return true;
+        return v.getGameMode() == GameMode.CREATIVE || v.getGameMode() == GameMode.SPECTATOR;
+    }
+
     private void killPlayersInSphere(Player shooter, Location c, double r) {
         for (Player v : c.getWorld().getPlayers()) {
-            if (v.equals(shooter) || v.getGameMode() == GameMode.CREATIVE || v.getGameMode() == GameMode.SPECTATOR)
-                continue;
+            if (skip(shooter, v)) continue;
             if (v.getLocation().distanceSquared(c) <= r * r) obliterate(v);
         }
     }
 
     private void killPlayersInColumn(Player shooter, Location c, double r, double below, double above) {
         for (Player v : c.getWorld().getPlayers()) {
-            if (v.equals(shooter) || v.getGameMode() == GameMode.CREATIVE || v.getGameMode() == GameMode.SPECTATOR)
-                continue;
+            if (skip(shooter, v)) continue;
             Location l = v.getLocation();
             double dx = l.getX() - c.getX(), dz = l.getZ() - c.getZ();
             if (dx * dx + dz * dz <= r * r && l.getY() >= c.getY() - below && l.getY() <= c.getY() + above)
@@ -175,8 +200,6 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     // ---------- NUKE ----------
 
     private void fireNuke(Player shooter, Location target) {
-        World w = target.getWorld();
-
         new BukkitRunnable() {
             int t = 0;
             @Override public void run() {
@@ -187,43 +210,47 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
                     return;
                 }
                 cancel();
-                impactNuke(shooter, target);
+                rainNuke(shooter, target);
             }
         }.runTaskTimer(this, 0L, 1L);
     }
 
-    private void impactNuke(Player shooter, Location target) {
+    private void rainNuke(Player shooter, Location target) {
         World w = target.getWorld();
-        final double radius = 30;
+        final double radius = 25;
+        final int sky = skyY(target);
 
-        w.strikeLightningEffect(target);
-        w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.5f);
-        w.spawnParticle(Particle.EXPLOSION_EMITTER, target, 20, 6, 3, 6, 0);
-        killPlayersInSphere(shooter, target, radius);
-
-        // Expanding rings of explosions, one ring per tick
+        // TNT rain: 8 per tick for 10 ticks
         new BukkitRunnable() {
-            double r = 0;
+            int n = 0;
             @Override public void run() {
-                if (r > radius) { cancel(); return; }
-                int points = Math.max(1, (int) (2 * Math.PI * r / 5));
-                for (int i = 0; i < points; i++) {
-                    double a = 2 * Math.PI * i / points;
-                    Location l = target.clone().add(Math.cos(a) * r, 0, Math.sin(a) * r);
-                    l.setY(w.getHighestBlockYAt(l) + 1);
-                    w.createExplosion(l, 7f, false, true, shooter);
+                if (n >= 10) { cancel(); return; }
+                for (int i = 0; i < 8; i++) {
+                    double a = RANDOM.nextDouble() * Math.PI * 2;
+                    double d = Math.sqrt(RANDOM.nextDouble()) * radius;
+                    Location l = new Location(w, target.getX() + Math.cos(a) * d,
+                            sky + RANDOM.nextInt(10), target.getZ() + Math.sin(a) * d);
+                    spawnTnt(l, shooter, 5f);
                 }
-                if (r == 0) w.createExplosion(target, 12f, true, true, shooter);
-                r += 5;
+                n++;
             }
-        }.runTaskTimer(this, 0L, 2L);
+        }.runTaskTimer(this, 0L, 1L);
+
+        // Impact
+        new BukkitRunnable() {
+            @Override public void run() {
+                w.strikeLightningEffect(target);
+                w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.5f);
+                w.spawnParticle(Particle.EXPLOSION_EMITTER, target, 20, 6, 3, 6, 0);
+                w.createExplosion(target, 15f, false, true, shooter);
+                killPlayersInSphere(shooter, target, 30);
+            }
+        }.runTaskLater(this, FALL_TICKS);
     }
 
     // ---------- STAB ----------
 
     private void fireStab(Player shooter, Location target) {
-        World w = target.getWorld();
-
         new BukkitRunnable() {
             int t = 0;
             @Override public void run() {
@@ -233,21 +260,35 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
                     return;
                 }
                 cancel();
-                impactStab(shooter, target);
+                dropStab(shooter, target);
             }
         }.runTaskTimer(this, 0L, 1L);
     }
 
-    private void impactStab(Player shooter, Location target) {
+    private void dropStab(Player shooter, Location target) {
+        World w = target.getWorld();
+        final int sky = skyY(target);
+
+        // A tight column of TNT falling straight down
+        for (int i = 0; i < 12; i++) {
+            Location l = new Location(w, target.getX(), Math.min(w.getMaxHeight() - 2, sky + i * 2), target.getZ());
+            spawnTnt(l, shooter, 6f);
+        }
+
+        // Impact: drill down
+        new BukkitRunnable() {
+            @Override public void run() {
+                w.strikeLightningEffect(target);
+                w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.8f);
+                killPlayersInColumn(shooter, target, 5, 80, 20);
+                drill(shooter, target);
+            }
+        }.runTaskLater(this, FALL_TICKS);
+    }
+
+    private void drill(Player shooter, Location target) {
         World w = target.getWorld();
         final int depth = 80;
-        final double radius = 5;
-
-        w.strikeLightningEffect(target);
-        w.playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 20f, 0.8f);
-        killPlayersInColumn(shooter, target, radius, depth, 20);
-
-        // Drill straight down, one explosion every tick
         new BukkitRunnable() {
             int d = 0;
             @Override public void run() {
