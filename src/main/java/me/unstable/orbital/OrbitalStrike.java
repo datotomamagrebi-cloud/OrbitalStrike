@@ -33,8 +33,7 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     private static final double NUKE_RADIUS = 40;     // perfect circle, in blocks
     private static final int NUKE_DEPTH = 18;         // crater depth at the center
     private static final int NUKE_CLEAR_TICKS = 20;   // crater shockwave duration (20 = 1 second)
-    private static final int NUKE_TNT = 200;          // total falling TNT
-    private static final int NUKE_TNT_PER_TICK = 10;
+    private static final double NUKE_RING_SPACING = 5.5; // gap between rings AND between TNT on a ring (~177 TNT)
 
     // STAB
     private static final int STAB_RADIUS = 5;                   // width of the hole
@@ -282,20 +281,17 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
             }
         }.runTaskTimer(this, 0L, 1L);
 
-        // TNT rain in an even circle
-        new BukkitRunnable() {
-            int spawned = 0;
-            @Override public void run() {
-                if (spawned >= NUKE_TNT) { cancel(); return; }
-                for (int i = 0; i < NUKE_TNT_PER_TICK && spawned < NUKE_TNT; i++, spawned++) {
-                    double r = NUKE_RADIUS * Math.sqrt((spawned + 0.5) / NUKE_TNT);
-                    double a = spawned * 2.399963229728653; // golden angle
-                    double x = target.getX() + Math.cos(a) * r;
-                    double z = target.getZ() + Math.sin(a) * r;
-                    spawnTnt(new Location(w, x, sky + RANDOM.nextInt(8), z), shooter, 4f, 30);
-                }
+        // TNT payload: concentric rings, evenly spaced, all falling together (like the real cannon)
+        List<Location> payload = new ArrayList<>();
+        payload.add(new Location(w, target.getX(), sky, target.getZ()));
+        for (double r = NUKE_RING_SPACING; r <= NUKE_RADIUS; r += NUKE_RING_SPACING) {
+            int count = (int) Math.round(2 * Math.PI * r / NUKE_RING_SPACING);
+            for (int i = 0; i < count; i++) {
+                double a = 2 * Math.PI * i / count;
+                payload.add(new Location(w, target.getX() + Math.cos(a) * r, sky, target.getZ() + Math.sin(a) * r));
             }
-        }.runTaskTimer(this, 0L, 1L);
+        }
+        for (Location l : payload) spawnTnt(l, shooter, 4f, 36);
     }
 
     // ---------- STAB ----------
