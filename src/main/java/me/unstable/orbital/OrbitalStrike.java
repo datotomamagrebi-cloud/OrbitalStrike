@@ -31,8 +31,9 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     // ---- Tweak these ----
     // NUKE
     private static final double NUKE_RADIUS = 40;     // perfect circle, in blocks
-    private static final int NUKE_DEPTH = 18;         // crater depth at the center
+    private static final int NUKE_DEPTH = 6;          // crater depth at the center (max)
     private static final int NUKE_CLEAR_TICKS = 20;   // crater shockwave duration (20 = 1 second)
+    private static final int NUKE_GROUND_FUSE = 40;   // ticks TNT sits on the ground before exploding (40 = 2 seconds)
     private static final double NUKE_RING_SPACING = 5.5; // gap between rings AND between TNT on a ring (~177 TNT)
 
     // STAB
@@ -210,13 +211,14 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         }.runTaskLater(this, releaseAfterTicks);
     }
 
-    private void spawnTnt(Location l, Player shooter, float yield, int fuse) {
+    private TNTPrimed spawnTnt(Location l, Player shooter, float yield, int fuse) {
         TNTPrimed t = l.getWorld().spawn(l, TNTPrimed.class);
         t.setFuseTicks(fuse);
         t.setYield(yield);
         t.setSource(shooter);
         t.setVelocity(new Vector(0, -2.5, 0));
         t.getPersistentDataContainer().set(tntKey, PersistentDataType.BYTE, (byte) 1);
+        return t;
     }
 
     private int skyY(Location target) {
@@ -236,7 +238,7 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
     // ---------- NUKE ----------
 
     private void fireNuke(Player shooter, Location target) {
-        holdChunks(target.getWorld(), target.getBlockX(), target.getBlockZ(), NUKE_RADIUS, 200L);
+        holdChunks(target.getWorld(), target.getBlockX(), target.getBlockZ(), NUKE_RADIUS, 400L);
         new BukkitRunnable() {
             int t = 0;
             @Override public void run() {
@@ -257,7 +259,50 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
         final int ground = target.getBlockY() - 1;
         final int sky = skyY(target);
 
-        // Shockwave: a perfect circle of terrain vanishes, expanding outward from the center
+        // TNT payload: concentric rings, evenly spaced, all falling together (like the real cannon)
+        List<Location> payload = new ArrayList<>();
+        payload.add(new Location(w, target.getX(), sky, target.getZ()));
+        for (double r = NUKE_RING_SPACING; r <= NUKE_RADIUS; r += NUKE_RING_SPACING) {
+            int count = (int) Math.round(2 * Math.PI * r / NUKE_RING_SPACING);
+            for (int i = 0; i < count; i++) {
+                double a = 2 * Math.PI * i / count;
+                payload.add(new Location(w, target.getX() + Math.cos(a) * r, sky, target.getZ() + Math.sin(a) * r));
+            }
+        }
+
+        // Long fuse while falling. The real countdown only starts once the TNT touches the ground.
+        List<TNTPrimed> tnts = new ArrayList<>();
+        for (Location l : payload) tnts.add(spawnTnt(l, shooter, 4f, 400));
+        final TNTPrimed center = tnts.get(0);
+
+        new BukkitRunnable() {
+            final Set<UUID> landed = new HashSet<>();
+            boolean crater = false;
+            int age = 0;
+
+            @Override public void run() {
+                age++;
+                boolean alive = false;
+                for (TNTPrimed t : tnts) {
+                    if (!t.isValid()) continue;
+                    alive = true;
+                    if (!landed.contains(t.getUniqueId()) && (t.isOnGround() || age > 200)) {
+                        landed.add(t.getUniqueId());
+                        t.setFuseTicks(NUKE_GROUND_FUSE); // explodes 2 seconds after landing
+                    }
+                }
+                // When the center TNT explodes, the crater appears
+                if (!crater && !center.isValid()) {
+                    crater = true;
+                    carveCrater(w, tx, tz, ground);
+                }
+                if (!alive) cancel();
+            }
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
+    /** A perfect circle of terrain vanishes, expanding outward from the center. */
+    private void carveCrater(World w, int tx, int tz, int ground) {
         new BukkitRunnable() {
             int k = 0;
             @Override public void run() {
@@ -272,7 +317,7 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
                         int x = tx + dx, z = tz + dz;
                         if (!w.isChunkLoaded(x >> 4, z >> 4)) continue;
                         double f = Math.sqrt(d2) / NUKE_RADIUS;
-                        int depth = (int) Math.round(NUKE_DEPTH * (1 - f * f)); // bowl-shaped crater
+                        int depth = (int) Math.round(NUKE_DEPTH * (1 - f * f)); // shallow bowl
                         int bottom = Math.max(w.getMinHeight() + 1, ground - depth);
                         clearColumn(w, x, z, bottom, w.getHighestBlockYAt(x, z));
                     }
@@ -280,18 +325,6 @@ public class OrbitalStrike extends JavaPlugin implements Listener, TabExecutor {
                 k++;
             }
         }.runTaskTimer(this, 0L, 1L);
-
-        // TNT payload: concentric rings, evenly spaced, all falling together (like the real cannon)
-        List<Location> payload = new ArrayList<>();
-        payload.add(new Location(w, target.getX(), sky, target.getZ()));
-        for (double r = NUKE_RING_SPACING; r <= NUKE_RADIUS; r += NUKE_RING_SPACING) {
-            int count = (int) Math.round(2 * Math.PI * r / NUKE_RING_SPACING);
-            for (int i = 0; i < count; i++) {
-                double a = 2 * Math.PI * i / count;
-                payload.add(new Location(w, target.getX() + Math.cos(a) * r, sky, target.getZ() + Math.sin(a) * r));
-            }
-        }
-        for (Location l : payload) spawnTnt(l, shooter, 4f, 36);
     }
 
     // ---------- STAB ----------
